@@ -109,10 +109,21 @@ class ComputeLoss:
         device = next(model.parameters()).device  # get model device
         h = model.hyp  # hyperparameters
         self.cb_w = getattr(model, "cb_weights", None)  # per-class weights for cls + box loss (class-balanced), or None
+        self.dro = getattr(model, "dro", None)  # Group DRO settings (Stage 2), or None
+        if self.dro is not None:
+            assert self.cb_w is None, "Group DRO and the static class-balanced loss are mutually exclusive"
+            n_c = torch.as_tensor(self.dro["n_c"], dtype=torch.float32, device=device)
+            self.dro_n = n_c  # training instances per class
+            self.dro_adj = self.dro["C"] / n_c.clamp(min=1).sqrt()  # group size adjustment C / sqrt(n_g)
+            self.dro_logq = torch.full_like(n_c, -torch.log(torch.tensor(float(len(n_c)))))  # log q_g, uniform start
+            self.dro_sum = torch.zeros_like(n_c)  # running per-class loss sum and batch count for the epoch log
+            self.dro_cnt = torch.zeros_like(n_c)
+            self.cb_w = self.dro_weights()  # q uniform -> all weights 1, identical to the baseline at the start
 
         # Define criteria
         BCEcls = nn.BCEWithLogitsLoss(
-            pos_weight=torch.tensor([h["cls_pw"]], device=device), reduction="mean" if self.cb_w is None else "none"
+            pos_weight=torch.tensor([h["cls_pw"]], device=device),
+            reduction="mean" if self.cb_w is None and self.dro is None else "none",
         )
         BCEobj = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([h["obj_pw"]], device=device))
 
@@ -134,12 +145,41 @@ class ComputeLoss:
         self.anchors = m.anchors
         self.device = device
 
+    def dro_weights(self):
+        """Per-class weights G*q_g rescaled to a mean of 1 over training instances (same normalization as CB)."""
+        q = self.dro_logq.exp()
+        return q * self.dro_n.sum() / (q * self.dro_n).sum()
+
+    def dro_update(self, cls_loss_sum, cls_count):
+        """Online Group DRO step (Sagawa et al., 2020): q_g <- q_g exp(eta (L_g + C/sqrt(n_g))), then renormalize.
+        Only classes present in the batch are updated, and their adjusted losses are centred on the batch mean, so a
+        class is not down-weighted merely because it is absent from many batches (which would penalize rare classes)."""
+        present = cls_count > 0
+        if not present.any():
+            return
+        L = torch.zeros_like(self.dro_logq)
+        L[present] = cls_loss_sum[present] / cls_count[present]  # mean cls+box loss of predictions matched to class g
+        g = L[present] + self.dro_adj[present]
+        self.dro_logq[present] += self.dro["eta"] * (g - g.mean())
+        self.dro_logq -= torch.logsumexp(self.dro_logq, 0)
+        self.dro_sum[present] += L[present]
+        self.dro_cnt[present] += 1
+        self.cb_w = self.dro_weights()
+
+    def dro_state(self):
+        """Current q and the epoch's mean per-class loss (for logging); resets the running loss."""
+        q = self.dro_logq.exp().tolist()
+        L = (self.dro_sum / self.dro_cnt.clamp(min=1)).tolist()
+        self.dro_sum.zero_(); self.dro_cnt.zero_()
+        return q, L
+
     def __call__(self, p, targets):  # predictions, targets
         """Performs forward pass, calculating class, box, and object loss for given predictions and targets."""
         lcls = torch.zeros(1, device=self.device)  # class loss
         lbox = torch.zeros(1, device=self.device)  # box loss
         lobj = torch.zeros(1, device=self.device)  # object loss
         tcls, tbox, indices, anchors = self.build_targets(p, targets)  # targets
+        terms = []  # per layer: (box loss per prediction, cls loss per prediction, class) for weighted losses
 
         # Losses
         for i, pi in enumerate(p):  # layer index, layer predictions
@@ -148,14 +188,17 @@ class ComputeLoss:
 
             if n := b.shape[0]:
                 pxy, pwh, _, pcls = pi[b, a, gj, gi].split((2, 2, 1, self.nc), 1)  # target-subset of predictions
-                w = None if self.cb_w is None else self.cb_w[tcls[i]]  # class weight of each matched prediction
 
                 # Regression
                 pxy = pxy.sigmoid() * 2 - 0.5
                 pwh = (pwh.sigmoid() * 2) ** 2 * anchors[i]
                 pbox = torch.cat((pxy, pwh), 1)  # predicted box
-                iou = bbox_iou(pbox, tbox[i], CIoU=True).squeeze()  # iou(prediction, target)
-                lbox += (1.0 - iou).mean() if w is None else ((1.0 - iou) * w).mean()  # iou loss
+                iou = bbox_iou(pbox, tbox[i], CIoU=True).squeeze(-1)  # iou(prediction, target)
+                if self.cb_w is None:
+                    lbox += (1.0 - iou).mean()  # iou loss
+                    box_i = None
+                else:
+                    box_i = 1.0 - iou
 
                 # Objectness
                 iou = iou.detach().clamp(0).type(tobj.dtype)
@@ -167,15 +210,38 @@ class ComputeLoss:
                 tobj[b, a, gj, gi] = iou  # iou ratio
 
                 # Classification
+                cls_i = None
                 if self.nc > 1:  # cls loss (only if multiple classes)
                     t = torch.full_like(pcls, self.cn, device=self.device)  # targets
                     t[range(n), tcls[i]] = self.cp
-                    lcls += self.BCEcls(pcls, t) if w is None else (self.BCEcls(pcls, t).mean(1) * w).mean()  # BCE
+                    if self.cb_w is None:
+                        lcls += self.BCEcls(pcls, t)  # BCE
+                    else:
+                        cls_i = self.BCEcls(pcls, t).mean(1)
+                if box_i is not None:
+                    terms.append((box_i, cls_i, tcls[i]))
 
             obji = self.BCEobj(pi[..., 4], tobj)
             lobj += obji * self.balance[i]  # obj loss
             if self.autobalance:
                 self.balance[i] = self.balance[i] * 0.9999 + 0.0001 / obji.detach().item()
+
+        # Group DRO: update q from this batch's per-class losses first (training only), then weight with the new q
+        if self.dro is not None and torch.is_grad_enabled() and terms:
+            s = torch.zeros(self.nc, device=self.device)
+            c = torch.zeros(self.nc, device=self.device)
+            for box_i, cls_i, cl in terms:
+                per = self.hyp["box"] * box_i.detach() + (self.hyp["cls"] * cls_i.detach() if cls_i is not None else 0)
+                s.index_add_(0, cl, per.float())
+                c.index_add_(0, cl, torch.ones_like(per, dtype=torch.float32))
+            self.dro_update(s, c)
+
+        # Class-weighted cls + box losses (static CB weights or adaptive DRO weights); same per-layer mean as default
+        for box_i, cls_i, cl in terms:
+            w = self.cb_w[cl]
+            lbox += (box_i * w).mean()
+            if cls_i is not None:
+                lcls += (cls_i * w).mean()
 
         if self.autobalance:
             self.balance = [x / self.balance[self.ssi] for x in self.balance]

@@ -343,6 +343,10 @@ def train(hyp, opt, device, callbacks):
         w *= n_c.sum() / (w * n_c).sum()
         model.cb_weights = torch.tensor(w, dtype=torch.float32, device=device)
         LOGGER.info(f"Class-balanced loss beta={opt.cb_beta}, class weights: {np.round(w, 3).tolist()}")
+    if opt.dro_eta > 0:  # Group DRO (Stage 2): adaptive class weights, same normalization as the CB weights
+        assert opt.cb_beta == 0, "--dro-eta and --cb-beta are mutually exclusive"
+        model.dro = dict(eta=opt.dro_eta, C=opt.dro_c, n_c=np.bincount(labels[:, 0].astype(int), minlength=nc).tolist())
+        LOGGER.info(f"Group DRO eta={opt.dro_eta}, C={opt.dro_c}, class counts: {model.dro['n_c']}")
     model.names = names
 
     # Start training
@@ -357,6 +361,14 @@ def train(hyp, opt, device, callbacks):
     scaler = GradScaler(enabled=amp)
     stopper, stop = EarlyStopping(patience=opt.patience), False
     compute_loss = ComputeLoss(model)  # init loss class
+    dro_csv = save_dir / "dro_q.csv"  # per-epoch q and per-class losses of Group DRO
+    if compute_loss.dro is not None and dro_csv.exists():  # resumed run: restore q from the last logged epoch
+        last = dro_csv.read_text().strip().splitlines()[-1].split(",")
+        if last[0] != "epoch":
+            q = torch.tensor([float(x) for x in last[1 : 1 + nc]], device=device).clamp(min=1e-12)
+            compute_loss.dro_logq = q.log() - torch.logsumexp(q.log(), 0)
+            compute_loss.cb_w = compute_loss.dro_weights()
+            LOGGER.info(f"Group DRO: restored q from {dro_csv}: {np.round(q.tolist(), 4).tolist()}")
     callbacks.run("on_train_start")
     LOGGER.info(
         f"Image sizes {imgsz} train, {imgsz} val\n"
@@ -455,6 +467,14 @@ def train(hyp, opt, device, callbacks):
         if RANK in {-1, 0}:
             # mAP
             callbacks.run("on_train_epoch_end", epoch=epoch)
+            if compute_loss.dro is not None:  # log Group DRO weights once per epoch
+                q, L = compute_loss.dro_state()
+                if not dro_csv.exists():
+                    nm = list(names.values()) if isinstance(names, dict) else list(names)
+                    dro_csv.write_text("epoch," + ",".join(f"q_{n}" for n in nm) + "," + ",".join(f"loss_{n}" for n in nm) + "\n")
+                with open(dro_csv, "a") as f:
+                    f.write(f"{epoch}," + ",".join(f"{x:.6f}" for x in q) + "," + ",".join(f"{x:.5f}" for x in L) + "\n")
+                LOGGER.info(f"Group DRO q: {np.round(q, 3).tolist()}")
             ema.update_attr(model, include=["yaml", "nc", "hyp", "names", "stride", "class_weights"])
             final_epoch = (epoch + 1 == epochs) or stopper.possible_stop
             if not noval or final_epoch:  # Calculate mAP
@@ -589,6 +609,8 @@ def parse_opt(known=False):
     parser.add_argument("--image-weights", action="store_true", help="use weighted image selection for training")
     parser.add_argument("--rfs-thr", type=float, default=0.0, help="repeat-factor sampling threshold t, 0 = off")
     parser.add_argument("--cb-beta", type=float, default=0.0, help="class-balanced loss beta, 0 = off")
+    parser.add_argument("--dro-eta", type=float, default=0.0, help="Group DRO step size eta_q, 0 = off")
+    parser.add_argument("--dro-c", type=float, default=0.0, help="Group DRO group-size adjustment C")
     parser.add_argument("--device", default="", help="cuda device, i.e. 0 or 0,1,2,3 or cpu")
     parser.add_argument("--multi-scale", action="store_true", help="vary img-size +/- 50%%")
     parser.add_argument("--single-cls", action="store_true", help="train multi-class data as single-class")
